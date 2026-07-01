@@ -1,0 +1,34 @@
+---
+# Exemple de surcharge pour votre environnement — copiez dans group_vars/ ou extra-vars.
+# Documentation : docs/CONFIGURATION.md
+# Ne commitez jamais de secrets en clair dans Git.
+
+ipa_base_domain: "ssi.internal"
+host_domain_suffix: "ssi.internal"
+ipa_realm: "SSI.INTERNAL"
+
+ipa_allowed_cas:
+  - admin
+  - prod
+  - hprod
+  - services
+
+ipa_ca_profiles:
+  admin: caIPAserviceCert94
+  prod: caIPAserviceCert94
+  hprod: caIPAserviceCert94
+  services: SubCAservices
+
+vault_api: "https://vault.prod.example.internal"
+vault_token: "{{ lookup('file', '/etc/vault/vault.token') }}"
+freeipa_principal: "{{ lookup('hashi_vault', 'secret=prod/data/apps/freeipa:username token=' ~ vault_token ~ ' url=' ~ vault_api) }}"
+freeipa_password: "{{ lookup('hashi_vault', 'secret=prod/data/apps/freeipa:password token=' ~ vault_token ~ ' url=' ~ vault_api) }}"
+
+csr_subject:
+  organizational_unit_name: "SSI"
+  organization_name: "Fiducial"
+  locality_name: "Lyon"
+  state_or_province_name: "Rhone"
+  country_name: "FR"
+
+tls_deploy_base_path: "/etc/ssi/tls"

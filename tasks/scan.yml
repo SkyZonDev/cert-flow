@@ -1,0 +1,77 @@
+---
+- name: "Scan | Valider la variable target_ca si définie"
+  ansible.builtin.assert:
+    that: target_ca in ipa_allowed_cas
+    fail_msg: "Erreur : target_ca doit être l'une des CA autorisées ({{ ipa_allowed_cas | join(', ') }})."
+  when: target_ca | length > 0
+
+- name: "Scan | Collecter les facts (requis pour ansible_date_time)"
+  ansible.builtin.setup:
+    gather_subset:
+      - "date_time"
+
+- name: "Scan | Court-circuiter le scan si FQDN cible défini"
+  ansible.builtin.set_fact:
+    certs_to_renew: ["{{ target_fqdn }}"]
+  when: target_fqdn | length > 0
+
+- name: "Scan FreeIPA"
+  when: target_fqdn | length == 0
+  block:
+    - name: "Scan | Récupérer la liste des certificats valides"
+      ansible.builtin.command:
+        argv: >-
+          {{
+            ['ipa', 'cert-find', '--status=VALID', '--sizelimit=0', '--raw']
+            + (['--subject=.' + target_ca + '.' + ipa_base_domain] if target_ca | length > 0 else [])
+          }}
+      register: cert_list_raw
+      changed_when: false
+
+    - name: "Scan | Extraire et structurer les données brutes"
+      ansible.builtin.set_fact:
+        parsed_certs: >-
+          {{
+            parsed_certs | default([]) + [{
+              'cn':     (item | regex_findall('subject:\s*CN=([^,\n]+)') | default([]) | first | default('')),
+              'expiry': (item | regex_findall('valid_not_after:\s*(\d+)') | default([]) | first | default('0'))
+            }]
+          }}
+      loop: "{{ cert_list_raw.stdout.split('\n\n') | select('search', 'subject:') | list }}"
+      when: item | length > 0
+
+    - name: "Scan | Dédupliquer par CN"
+      ansible.builtin.set_fact:
+        best_cert_by_cn: >-
+          {{
+            best_cert_by_cn | default({}) | combine(
+              { item.cn: item }
+              if item.cn not in (best_cert_by_cn | default({}))
+                 or (item.expiry | int) > ((best_cert_by_cn | default({}))[item.cn].expiry | int)
+              else {}
+            )
+          }}
+      loop: "{{ parsed_certs | default([]) }}"
+      when: item.cn | length > 0
+
+    - name: "Scan | Calculer les limites temporelles (epoch)"
+      ansible.builtin.set_fact:
+        renewal_limit: "{{ (ansible_date_time.epoch | int) + (renewal_threshold_days | int * 86400) }}"
+        test_limit: "{{ (ansible_date_time.epoch | int) + (test_threshold_days | int * 86400) }}"
+        deduped_certs: "{{ best_cert_by_cn.values() | list }}"
+
+    - name: "Scan | Identifier les certificats éligibles"
+      ansible.builtin.set_fact:
+        certs_to_renew: "{{ certs_to_renew + [item.cn] }}"
+      loop: "{{ deduped_certs | default([]) }}"
+      when:
+        - item.cn | length > 0
+        - item.expiry | length > 0
+        - target_ca | length > 0 or (item.cn.split('.') | length > 2 and item.cn.split('.')[1] in ipa_allowed_cas)
+        - >
+          (not (test_mode | bool) and (item.expiry | int // 1000) < (renewal_limit | int)) or
+          ((test_mode | bool) and (item.expiry | int // 1000) > (test_limit | int))
+
+- name: "Scan | Afficher les certificats éligibles"
+  ansible.builtin.debug:
+    var: certs_to_renew

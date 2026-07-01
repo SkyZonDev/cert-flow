@@ -1,0 +1,205 @@
+---
+# Attentes : target_host, gen_cert_name, gen_domain, full_cert_content, full_key_content, service
+- name: "Déploiement sur {{ target_host_fqdn }}"
+  vars:
+    target_host_fqdn: "{{ target_host if (host_domain_suffix | length == 0) else target_host ~ '.' ~ host_domain_suffix }}"
+    tls_service: "{{ service | default(tls_default_service, true) }}"
+    tls_group: "{{ service | default(tls_default_group, true) }}"
+  block:
+    - name: "Définir les chemins de déploiement TLS"
+      ansible.builtin.set_fact:
+        crt_dest: "{{ tls_deploy_base_path }}/{{ tls_service }}/{{ gen_cert_name }}.{{ gen_domain }}.crt"
+        key_dest: "{{ tls_deploy_base_path }}/{{ tls_service }}/{{ gen_cert_name }}.{{ gen_domain }}.crt.key"
+        tls_dir: "{{ tls_deploy_base_path }}/{{ tls_service }}"
+        ca_tmp_path: "/tmp/{{ gen_ca }}.ca.pem"
+
+    - name: "Créer le répertoire de destination TLS"
+      ansible.builtin.file:
+        path: "{{ tls_dir }}"
+        state: directory
+        owner: "{{ tls_key_owner }}"
+        group: "{{ tls_group }}"
+        mode: "{{ tls_dir_mode }}"
+
+    - name: "Déposer le certificat .crt"
+      ansible.builtin.copy:
+        content: "{{ full_cert_content }}"
+        dest: "{{ crt_dest }}"
+        owner: "{{ tls_key_owner }}"
+        group: "{{ tls_group }}"
+        mode: "{{ tls_cert_mode }}"
+        backup: true
+      register: crt_copy_result
+
+    - name: "Déposer la clé privée .key"
+      ansible.builtin.copy:
+        content: "{{ full_key_content }}"
+        dest: "{{ key_dest }}"
+        owner: "{{ tls_key_owner }}"
+        group: "{{ tls_group }}"
+        mode: "{{ tls_key_mode }}"
+        backup: true
+      register: key_copy_result
+      no_log: true
+
+    - name: "Vérifier que le certificat est un x509 valide et lisible"
+      ansible.builtin.command:
+        cmd: "openssl x509 -noout -in {{ crt_dest }}"
+      register: crt_valid_check
+      changed_when: false
+      failed_when: crt_valid_check.rc != 0
+
+    - name: "Vérifier que le certificat n'est pas expiré"
+      ansible.builtin.command:
+        cmd: "openssl x509 -checkend 0 -noout -in {{ crt_dest }}"
+      register: crt_expiry_check
+      changed_when: false
+      failed_when: crt_expiry_check.rc != 0
+
+    - name: "Vérifier que la clé privée est lisible et structurellement valide"
+      ansible.builtin.command:
+        cmd: "openssl rsa -check -noout -in {{ key_dest }}"
+      register: key_valid_check
+      changed_when: false
+      failed_when: key_valid_check.rc != 0
+      no_log: true
+
+    - name: "Extraire le modulus du certificat"
+      ansible.builtin.shell:
+        cmd: "openssl x509 -noout -modulus -in {{ crt_dest }} | openssl md5"
+      register: crt_modulus
+      changed_when: false
+
+    - name: "Extraire le modulus de la clé privée"
+      ansible.builtin.shell:
+        cmd: "openssl rsa -noout -modulus -in {{ key_dest }} | openssl md5"
+      register: key_modulus
+      changed_when: false
+      no_log: true
+
+    - name: "Vérifier la correspondance certificat / clé privée"
+      ansible.builtin.assert:
+        that:
+          - crt_modulus.stdout == key_modulus.stdout
+        fail_msg: "Le certificat et la clé privée ne correspondent pas sur {{ target_host_fqdn }}"
+        success_msg: "Certificat et clé privée correspondent"
+      no_log: true
+
+    - name: "Déposer temporairement le bundle CA pour vérification de chaîne"
+      ansible.builtin.copy:
+        content: "{{ ca_chain_content ~ '\n' ~ ca_root }}"
+        dest: "{{ ca_tmp_path }}"
+        owner: "{{ tls_key_owner }}"
+        mode: "{{ tls_cert_mode }}"
+      when:
+        - ca_chain_content is defined
+        - ca_chain_content | length > 0
+        - ca_root is defined
+
+    - name: "Vérifier la chaîne de confiance du certificat contre la CA root"
+      ansible.builtin.command:
+        cmd: "openssl verify -CAfile {{ ca_tmp_path }} {{ crt_dest }}"
+      register: ca_verify_check
+      changed_when: false
+      failed_when: "'OK' not in ca_verify_check.stdout"
+      when:
+        - ca_chain_content is defined
+        - ca_chain_content | length > 0
+        - ca_root is defined
+
+    - name: "Supprimer le bundle CA temporaire"
+      ansible.builtin.file:
+        path: "{{ ca_tmp_path }}"
+        state: absent
+      when:
+        - ca_chain_content is defined
+        - ca_chain_content | length > 0
+        - ca_root is defined
+
+    - name: "Vérifier les permissions effectives de la clé privée"
+      ansible.builtin.stat:
+        path: "{{ key_dest }}"
+      register: key_stat
+
+    - name: "Échouer si la clé privée n'a pas les permissions attendues"
+      ansible.builtin.assert:
+        that:
+          - key_stat.stat.mode == tls_key_mode
+          - key_stat.stat.pw_name == tls_key_owner
+        fail_msg: "Permissions ou propriétaire incorrects sur {{ key_dest }}"
+
+    - name: "Recharger le service associé ({{ service | default('aucun') }})"
+      ansible.builtin.service:
+        name: "{{ service }}"
+        state: reloaded
+      ignore_errors: true
+      when: service is defined and service | length > 0
+
+  rescue:
+    - name: "Afficher l'erreur de déploiement"
+      ansible.builtin.debug:
+        msg: "Échec sur {{ target_host_fqdn }} : {{ ansible_failed_result.msg | default('erreur inconnue') }}"
+
+    - name: "Rollback .crt — restaurer la sauvegarde"
+      ansible.builtin.copy:
+        src: "{{ crt_copy_result.backup_file }}"
+        dest: "{{ crt_dest }}"
+        owner: "{{ tls_key_owner }}"
+        group: "{{ tls_group }}"
+        mode: "{{ tls_cert_mode }}"
+        remote_src: true
+      when:
+        - crt_copy_result is defined
+        - crt_copy_result.backup_file is defined
+      ignore_errors: true
+
+    - name: "Rollback .crt — supprimer le fichier nouvellement créé (pas de version antérieure)"
+      ansible.builtin.file:
+        path: "{{ crt_dest }}"
+        state: absent
+      when:
+        - crt_copy_result is defined
+        - crt_copy_result.changed | default(false)
+        - crt_copy_result.backup_file is not defined
+      ignore_errors: true
+
+    - name: "Rollback .key — restaurer la sauvegarde"
+      ansible.builtin.copy:
+        src: "{{ key_copy_result.backup_file }}"
+        dest: "{{ key_dest }}"
+        owner: "{{ tls_key_owner }}"
+        group: "{{ tls_group }}"
+        mode: "{{ tls_key_mode }}"
+        remote_src: true
+      when:
+        - key_copy_result is defined
+        - key_copy_result.backup_file is defined
+      ignore_errors: true
+      no_log: true
+
+    - name: "Rollback .key — supprimer le fichier nouvellement créé (pas de version antérieure)"
+      ansible.builtin.file:
+        path: "{{ key_dest }}"
+        state: absent
+      when:
+        - key_copy_result is defined
+        - key_copy_result.changed | default(false)
+        - key_copy_result.backup_file is not defined
+      ignore_errors: true
+
+    - name: "Nettoyer les backups temporaires sur l'hôte cible"
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ crt_copy_result.backup_file | default(omit) }}"
+        - "{{ key_copy_result.backup_file | default(omit) }}"
+      when: item is defined and item != omit
+      ignore_errors: true
+
+    - name: "Propager l'échec"
+      ansible.builtin.fail:
+        msg: "Déploiement échoué sur {{ target_host_fqdn }}"
+
+  delegate_to: "{{ target_host_fqdn }}"
+  become: true

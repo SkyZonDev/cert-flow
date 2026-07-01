@@ -1,0 +1,58 @@
+---
+- name: "{{ current_fqdn }} | Dériver les variables depuis le FQDN"
+  ansible.builtin.set_fact:
+    gen_cert_name: "{{ current_fqdn.split('.')[0] }}"
+    gen_ca: "{{ current_fqdn.split('.')[1] }}"
+    gen_domain: "{{ current_fqdn.split('.')[1:] | join('.') }}"
+    gen_fqdn: "{{ current_fqdn }}"
+
+- name: "{{ current_fqdn }} | Récupérer les informations Vault"
+  community.hashi_vault.vault_read:
+    url: "{{ vault_api }}"
+    path: "{{ vault_cert_path_prefix }}/{{ gen_fqdn }}"
+    token: "{{ vault_token }}"
+  register: vault_fqdn
+
+- name: "{{ current_fqdn }} | Isoler les variables Vault de l'hôte"
+  ansible.builtin.set_fact:
+    vault_base_data: "{{ vault_fqdn.data.data.data }}"
+    host_renew_flag: "{{ vault_fqdn.data.data.data.get('renew', true) }}"
+    hostsname: "{{ vault_fqdn.data.data.data['hosts'] }}"
+    service: "{{ vault_fqdn.data.data.data['service'] }}"
+
+- name: "Bloc de renouvellement (ignoré si renew = false dans Vault)"
+  when: host_renew_flag | bool
+  block:
+    - name: "{{ current_fqdn }} | Lancer la génération"
+      ansible.builtin.include_tasks: generate.yml
+
+    - name: "{{ current_fqdn }} | Déployer le nouveau certificat"
+      ansible.builtin.include_tasks: deploy.yml
+      loop: "{{ hostsname.split(',') | map('trim') | list }}"
+      loop_control:
+        loop_var: target_host
+      when: allow_deploy | bool
+
+    - name: "{{ current_fqdn }} | Nettoyer les anciens certificats"
+      when: remove_old_certs | bool
+      block:
+        - name: "{{ current_fqdn }} | Rechercher les anciens certificats"
+          ansible.builtin.command:
+            argv:
+              - ipa
+              - cert-find
+              - "--status=VALID"
+              - "--sizelimit=0"
+              - "--raw"
+              - "--subject=CN={{ current_fqdn }}"
+          register: old_cert_search
+          changed_when: false
+          failed_when: false
+
+        - name: "{{ current_fqdn }} | Supprimer les anciens certificats"
+          ansible.builtin.command:
+            argv:
+              - ipa
+              - cert-del
+              - "{{ item }}"
+          loop: "{{ old_cert_search.stdout | regex_findall('(Numéro de série|Serial number|serial_number):\\s*(\\d+)', '\\2') | reject('equalto', current_cert_id) | list }}"

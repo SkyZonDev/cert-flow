@@ -1,0 +1,80 @@
+---
+# Action principale du rôle : 'create', 'renew' ou 'scan'
+ipa_action: "create"
+
+# -- Domaine et convention de nommage --
+# Suffixe DNS de base (ex. example.internal → cert.prod.example.internal)
+ipa_base_domain: "example.internal"
+# Suffixe inventaire pour delegate_to (vide si hostsname contient déjà le FQDN)
+host_domain_suffix: "example.internal"
+
+# -- FreeIPA --
+ipa_realm: "EXAMPLE.INTERNAL"
+# Liste des autorités de certification FreeIPA autorisées
+ipa_allowed_cas:
+  - admin
+  - prod
+  - hprod
+  - services
+# Mapping CA → profil de certificat FreeIPA (--profile-id)
+ipa_ca_profiles:
+  admin: caIPAserviceCert
+  prod: caIPAserviceCert
+  hprod: caIPAserviceCert
+  services: SubCAservices
+ipa_ca_profile_default: caIPAserviceCert
+# Principal du service FreeIPA créé pour la signature (HTTP est le cas courant)
+ipa_service_type: "HTTP"
+
+# -- Authentification (à surcharger dans group_vars / vault) --
+vault_api: ""
+vault_token: ""
+freeipa_principal: ""
+freeipa_password: ""
+
+# -- Chemins Vault (KV v2) --
+vault_cert_path_prefix: "certs/data"
+vault_ca_path: "certs/data/ca"
+vault_ca_root_key: "ca_root"
+vault_ca_chain_key_prefix: "ca_"
+
+# -- CSR / clé privée --
+openssl_key_size: 4096
+include_localhost_san: false
+csr_subject:
+  organizational_unit_name: "IT"
+  organization_name: "Example Organization"
+  locality_name: "Paris"
+  state_or_province_name: "Ile-de-France"
+  country_name: "FR"
+
+# -- Déploiement TLS sur les hôtes cibles --
+tls_deploy_base_path: "/etc/pki/tls"
+tls_default_service: "certs"
+tls_default_group: "root"
+tls_dir_mode: "0755"
+tls_cert_mode: "0644"
+tls_key_mode: "0640"
+tls_key_owner: "root"
+
+# -- Variables relatives à la CREATION --
+hostsname: ""
+cert_name: ""
+nom_ca: ""
+san_dns: ""
+san_ip: ""
+service: ""
+renew: true
+deploy_cert: true
+force_create: false
+
+# -- Variables relatives au RENOUVELLEMENT --
+test_mode: false
+test_threshold_days: 730
+renewal_threshold_days: 14
+allow_deploy: true  # Si false : renouvelle (génération + Vault) sans déployer sur les hôtes
+dry_run: false      # Si true : scan uniquement, calcule certs_to_renew sans renouveler
+target_ca: ""
+target_fqdn: ""
+remove_old_certs: false
+certs_to_renew: []

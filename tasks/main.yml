@@ -1,0 +1,43 @@
+---
+- name: "Valider les variables d'authentification requises"
+  ansible.builtin.assert:
+    that:
+      - vault_api | length > 0
+      - vault_token | length > 0
+      - freeipa_principal | length > 0
+      - freeipa_password | length > 0
+      - ipa_base_domain | length > 0
+    fail_msg: >-
+      Variables obligatoires manquantes : vault_api, vault_token, freeipa_principal,
+      freeipa_password et ipa_base_domain doivent être définies (group_vars, extra-vars ou Vault).
+
+- name: "Authentification Kerberos (kinit)"
+  ansible.builtin.expect:
+    command: "kinit {{ freeipa_principal }}"
+    responses:
+      (?i)password: "{{ freeipa_password }}"
+  register: kinit_result
+  changed_when: false
+  failed_when: kinit_result.rc != 0
+  no_log: true
+
+- name: "Routage vers l'action demandée"
+  block:
+    - name: "Exécuter la logique de création"
+      ansible.builtin.include_tasks: create.yml
+      when: ipa_action == 'create'
+
+    - name: "Exécuter la logique de renouvellement"
+      ansible.builtin.include_tasks: renew.yml
+      when: ipa_action == 'renew'
+
+    - name: "Exécuter le scan des certificats"
+      ansible.builtin.include_tasks: scan.yml
+      when: ipa_action == 'scan'
+
+  always:
+    - name: "Détruire le ticket Kerberos (kdestroy)"
+      ansible.builtin.command: kdestroy
+      ignore_errors: true
+      changed_when: false
+      when: kinit_result is defined and kinit_result.rc == 0

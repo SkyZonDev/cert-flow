@@ -1,0 +1,11 @@
+---
+- name: "Renouvellement | Scanner les certificats éligibles"
+  ansible.builtin.include_tasks: scan.yml
+
+- name: "Renouvellement | Traiter chaque certificat éligible"
+  ansible.builtin.include_tasks: renew_single.yml
+  loop: "{{ certs_to_renew }}"
+  loop_control:
+    loop_var: current_fqdn
+    label: "{{ current_fqdn }}"
+  when: not (dry_run | bool)

@@ -1,0 +1,18 @@
+---
+galaxy_info:
+  role_name: ipa_vault
+  author: cla_ssi
+  description: >-
+    Cycle de vie des certificats TLS internes via FreeIPA et HashiCorp Vault
+    (création, renouvellement, scan et déploiement optionnel).
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms: []
+  galaxy_tags:
+    - freeipa
+    - vault
+    - pki
+    - tls
+    - certificates
+
+dependencies: []

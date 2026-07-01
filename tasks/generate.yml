@@ -1,0 +1,157 @@
+---
+# Attentes : gen_fqdn, gen_domain, gen_cert_name, gen_ca, vault_base_data
+- name: "{{ gen_fqdn }} | Initialiser les chemins temporaires"
+  ansible.builtin.set_fact:
+    tmp_key: "/tmp/{{ gen_fqdn }}.key"
+    tmp_csr: "/tmp/{{ gen_fqdn }}.csr"
+    tmp_crt: "/tmp/{{ gen_fqdn }}.crt"
+    ipa_service_principal: "{{ ipa_service_type }}/{{ gen_fqdn }}@{{ ipa_realm }}"
+    ipa_cert_profile: "{{ ipa_ca_profiles[gen_ca] | default(ipa_ca_profile_default) }}"
+
+- name: "{{ gen_fqdn }} | Vérifier que l'enregistrement DNS existe"
+  ansible.builtin.command:
+    argv:
+      - ipa
+      - dnsrecord-show
+      - "{{ gen_domain }}"
+      - "{{ gen_cert_name }}"
+  register: dns_record_check
+  changed_when: false
+  failed_when: dns_record_check.rc not in [0, 2]
+
+- name: "{{ gen_fqdn }} | Arrêt si l'enregistrement DNS est introuvable"
+  ansible.builtin.fail:
+    msg: "Arrêt : L'enregistrement DNS {{ gen_fqdn }} est inexistant."
+  when: dns_record_check.rc == 2
+
+- name: "{{ gen_fqdn }} | Vérifier si le service FreeIPA existe"
+  ansible.builtin.command:
+    argv:
+      - ipa
+      - service-find
+      - "{{ ipa_service_principal }}"
+  register: ipa_service_check
+  ignore_errors: true
+  changed_when: false
+
+- name: "{{ gen_fqdn }} | Créer le service FreeIPA s'il n'existe pas"
+  ansible.builtin.command:
+    argv:
+      - ipa
+      - service-add
+      - "{{ ipa_service_principal }}"
+      - "--skip-host-check"
+  when: "'0 service' in ipa_service_check.stdout"
+
+- name: "{{ gen_fqdn }} | Générer la clé privée"
+  community.crypto.openssl_privatekey:
+    path: "{{ tmp_key }}"
+    size: "{{ openssl_key_size | int }}"
+
+- name: "{{ gen_fqdn }} | Construire la liste des SAN"
+  ansible.builtin.set_fact:
+    csr_subject_alt_name: >-
+      {{
+        (
+          (
+            [gen_fqdn]
+            + (['localhost'] if include_localhost_san | bool else [])
+            + (effective_san_dns | split(',') | map('trim') | reject('equalto', '') | list)
+          ) | unique | map('regex_replace', '^(.*)$', 'DNS:\1') | list
+        )
+        + (
+          effective_san_ip | split(',') | map('trim') | reject('equalto', '') | list
+          | map('regex_replace', '^(.*)$', 'IP:\1') | list
+        )
+      }}
+  vars:
+    effective_san_dns: "{{ san_dns | default(vault_base_data.san_dns | default('')) }}"
+    effective_san_ip: "{{ san_ip | default(vault_base_data.san_ip | default('')) }}"
+
+- name: "{{ gen_fqdn }} | Générer le CSR"
+  community.crypto.openssl_csr:
+    path: "{{ tmp_csr }}"
+    privatekey_path: "{{ tmp_key }}"
+    common_name: "{{ gen_fqdn }}"
+    organizational_unit_name: "{{ csr_subject.organizational_unit_name }}"
+    organization_name: "{{ csr_subject.organization_name }}"
+    locality_name: "{{ csr_subject.locality_name }}"
+    state_or_province_name: "{{ csr_subject.state_or_province_name }}"
+    country_name: "{{ csr_subject.country_name }}"
+    subject_alt_name: "{{ csr_subject_alt_name }}"
+
+- name: "{{ gen_fqdn }} | Soumettre le CSR à FreeIPA"
+  ansible.builtin.command:
+    argv:
+      - ipa
+      - cert-request
+      - "{{ tmp_csr }}"
+      - "--principal={{ ipa_service_principal }}"
+      - "--ca={{ gen_ca }}"
+      - "--profile-id={{ ipa_cert_profile }}"
+  register: ipa_cert
+
+- name: "{{ gen_fqdn }} | Extraire l'ID du certificat"
+  ansible.builtin.set_fact:
+    current_cert_id: "{{ ipa_cert.stdout | regex_search('(Numéro de série|Serial number):\\s*(\\d+)', '\\2') | first }}"
+
+- name: "{{ gen_fqdn }} | Attendre la signature et exporter"
+  ansible.builtin.command:
+    argv:
+      - ipa
+      - cert-show
+      - "--ca={{ gen_ca }}"
+      - "{{ current_cert_id }}"
+      - "--out"
+      - "{{ tmp_crt }}"
+  register: cert_show_result
+  until: cert_show_result.stdout != ""
+  retries: 10
+  delay: 5
+  changed_when: false
+
+- name: "{{ gen_fqdn }} | Lire le certificat et la clé (slurp)"
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop:
+    - "{{ tmp_crt }}"
+    - "{{ tmp_key }}"
+  register: slurp_files
+  no_log: true
+
+- name: "{{ gen_fqdn }} | Récupérer la CA root depuis Vault"
+  community.hashi_vault.vault_read:
+    url: "{{ vault_api }}"
+    path: "{{ vault_ca_path }}"
+    token: "{{ vault_token }}"
+  register: vault_ca
+
+- name: "Isoler la chaîne CA correspondante"
+  ansible.builtin.set_fact:
+    ca_root: "{{ vault_ca.data.data.data[vault_ca_root_key] }}"
+    ca_chain_content: "{{ vault_ca.data.data.data[vault_ca_chain_key_prefix ~ gen_ca] }}"
+  no_log: true
+
+- name: "{{ gen_fqdn }} | Concaténer la chaîne et extraire la clé"
+  ansible.builtin.set_fact:
+    full_cert_content: "{{ (slurp_files.results[0].content | b64decode) ~ '\n' ~ ca_chain_content }}"
+    full_key_content: "{{ slurp_files.results[1].content | b64decode }}"
+  no_log: true
+
+- name: "{{ gen_fqdn }} | Pousser le certificat complet dans Vault"
+  community.hashi_vault.vault_write:
+    url: "{{ vault_api }}"
+    path: "{{ vault_cert_path_prefix }}/{{ gen_fqdn }}"
+    token: "{{ vault_token }}"
+    data:
+      data: "{{ vault_base_data | combine({'crt': full_cert_content, 'key': full_key_content}) }}"
+  no_log: true
+
+- name: "{{ gen_fqdn }} | Nettoyer les fichiers locaux temporaires"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ tmp_csr }}"
+    - "{{ tmp_crt }}"
+    - "{{ tmp_key }}"

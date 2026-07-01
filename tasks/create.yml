@@ -1,0 +1,106 @@
+---
+- name: "Création | Valider les variables requises"
+  ansible.builtin.assert:
+    that:
+      - nom_ca in ipa_allowed_cas
+      - hostsname | length > 0
+      - cert_name | length > 0
+    fail_msg: "Erreur : variables 'nom_ca', 'hostsname' ou 'cert_name' invalides."
+
+- name: "Création | Initialiser les variables du certificat cible"
+  ansible.builtin.set_fact:
+    gen_fqdn: "{{ cert_name }}.{{ nom_ca }}.{{ ipa_base_domain }}"
+    gen_domain: "{{ nom_ca }}.{{ ipa_base_domain }}"
+    gen_cert_name: "{{ cert_name }}"
+    gen_ca: "{{ nom_ca }}"
+    vault_base_data:
+      hosts: "{{ hostsname }}"
+      service: "{{ service }}"
+      san_dns: "{{ san_dns }}"
+      san_ip: "{{ san_ip }}"
+      renew: "{{ renew }}"
+
+- name: "Création | Vérifier si l'entrée Vault existe déjà"
+  community.hashi_vault.vault_read:
+    url: "{{ vault_api }}"
+    path: "{{ vault_cert_path_prefix }}/{{ gen_fqdn }}"
+    token: "{{ vault_token }}"
+  register: vault_secret_check
+  failed_when: false
+  changed_when: false
+  when: not force_create | bool
+
+- name: "Création | Arrêt si l'entrée Vault existe déjà"
+  ansible.builtin.fail:
+    msg: "Erreur : l'entrée Vault {{ vault_cert_path_prefix }}/{{ gen_fqdn }} existe déjà. Utilisez force_create: true pour forcer."
+  when:
+    - not vault_secret_check.failed | default(false)
+    - not force_create | bool
+
+- name: "Création | Avertissement - Entrée Vault existante (force_create activé)"
+  ansible.builtin.debug:
+    msg: "⚠️  AVERTISSEMENT: L'entrée Vault {{ vault_cert_path_prefix }}/{{ gen_fqdn }} existe déjà et sera remplacée (force_create: true)"
+  when:
+    - not vault_secret_check.failed | default(false)
+    - force_create | bool
+
+- name: "Création | Vérifier si un certificat valide existe déjà sur FreeIPA"
+  ansible.builtin.command:
+    argv:
+      - ipa
+      - cert-find
+      - "--status=VALID"
+      - "--subject={{ gen_fqdn }}"
+  register: ipa_cert_check
+  ignore_errors: true
+  changed_when: false
+  when: not force_create | bool
+
+- name: "Création | Arrêt si un certificat valide existe déjà"
+  ansible.builtin.fail:
+    msg: "Un certificat valide existe déjà pour {{ gen_fqdn }}. Utilisez force_create: true pour forcer la création."
+  when:
+    - not force_create | bool
+    - "'0 certificat' not in ipa_cert_check.stdout"
+
+- name: "Création | Vérifier les certificats existants sur FreeIPA (force_create activé)"
+  ansible.builtin.command:
+    argv:
+      - ipa
+      - cert-find
+      - "--subject={{ gen_fqdn }}"
+  register: existing_certs_check
+  ignore_errors: true
+  changed_when: false
+  when: force_create | bool
+
+- name: "Création | Générer le certificat et l'enregistrer"
+  ansible.builtin.include_tasks: generate.yml
+
+- name: "Création | Déployer le certificat (SSH push)"
+  ansible.builtin.include_tasks: deploy.yml
+  loop: "{{ hostsname.split(',') | map('trim') | list }}"
+  loop_control:
+    loop_var: target_host
+  when: deploy_cert | bool
+
+- name: "Création | Avertissement - Certificats existants à supprimer manuellement"
+  ansible.builtin.debug:
+    msg: |
+      ⚠️  ATTENTION: Des certificats existants ont été trouvés pour {{ gen_fqdn }}
+
+      Si ces certificats sont actuellement en cours d'utilisation sur vos services,
+      vous DEVEZ les supprimer manuellement de FreeIPA après migration:
+
+      Commandes de suppression:
+        ipa cert-find --subject={{ gen_fqdn }}
+        ipa cert-remove <SERIAL_NUMBER>
+
+      Les anciens certificats en cache peuvent causer des erreurs de validation.
+      Vérifiez que tous les services ont bien basculé vers le nouveau certificat
+      avant de supprimer les anciens.
+  when:
+    - force_create | bool
+    - existing_certs_check is defined
+    - not existing_certs_check.failed | default(false)
+    - "'0 certificat' not in existing_certs_check.stdout"
